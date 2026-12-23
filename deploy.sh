@@ -42,7 +42,7 @@ if [ -z "$ID" ]; then
   echo "创建 D1 数据库 tg-inbox ..."
   OUT=$(npx wrangler d1 create tg-inbox 2>&1)
   echo "$OUT"
-  ID=$(printf '%s' "$OUT" | sed -n 's/.*"database_id": *"\([^"]*\)".*/\1/p' | head -1)
+  ID=$(printf '%s' "$OUT" | grep -oE '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' | head -1)
 fi
 
 if [ -z "$ID" ]; then
