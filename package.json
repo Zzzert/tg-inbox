@@ -1,0 +1,14 @@
+{
+  "name": "tg-inbox",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute tg-inbox --file=schema.sql --remote",
+    "db:init:local": "wrangler d1 execute tg-inbox --file=schema.sql --local"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

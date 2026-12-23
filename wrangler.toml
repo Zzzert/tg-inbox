@@ -1,0 +1,9 @@
+name = "tg-inbox"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# 把 wrangler d1 create tg-inbox 输出的 database_id 填到这里
+[[d1_databases]]
+binding = "DB"
+database_name = "tg-inbox"
+database_id = "REPLACE_WITH_DATABASE_ID"

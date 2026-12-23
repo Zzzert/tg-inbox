@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.dev.vars
+secrets.json
+secrets.*.json
+*.log
+.DS_Store
