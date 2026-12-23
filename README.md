@@ -78,6 +78,21 @@ bash deploy.sh
 用管理员的 Telegram 账号给机器人发送：/bind 你的ADMIN_CODE
 ```
 
+### 免浏览器人机验证：Cloudflare API Token
+
+Cloudflare 登录页的人机验证无法通过代码关闭。如果不想每次部署都走浏览器授权，可以创建一个 API Token：
+
+1. Cloudflare 控制台 → **My Profile** → **API Tokens** → **Create Token**
+2. 用 **Edit Cloudflare Workers** 模板；如果脚本要建 D1，请确认有 D1 编辑权限
+3. 复制 token，保存到项目根目录的 `.cloudflare-token` 文件（只放一行 token）
+4. 以后直接运行 `bash deploy.sh`，脚本会自动读取它，不再弹出浏览器验证
+
+`.cloudflare-token` 已在 `.gitignore` 中，不会被提交。也可以在运行时用环境变量：
+
+```bash
+CLOUDFLARE_API_TOKEN=你的token bash deploy.sh
+```
+
 ### 绑定管理员
 
 1. 用**管理员自己的 Telegram 账号**打开与机器人的私聊。

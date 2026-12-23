@@ -15,9 +15,19 @@ if grep -q 'YOUR_' secrets.json; then
   exit 1
 fi
 
-if ! npx wrangler whoami >/dev/null 2>&1; then
-  echo "还没登录 Cloudflare，请先运行：npx wrangler login"
-  exit 1
+# 免浏览器验证：优先使用 API Token（环境变量或 .cloudflare-token 文件）
+if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] && [ -f .cloudflare-token ]; then
+  CLOUDFLARE_API_TOKEN=$(tr -d '\r\n' < .cloudflare-token)
+  export CLOUDFLARE_API_TOKEN
+fi
+
+if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+  if ! npx wrangler whoami >/dev/null 2>&1; then
+    echo "还没登录 Cloudflare，任选一种方式："
+    echo "  1) npx wrangler login          # 浏览器授权（会出现人机验证）"
+    echo "  2) 创建 Cloudflare API Token 保存到 .cloudflare-token，再运行本脚本"
+    exit 1
+  fi
 fi
 
 BOT=$(python3 -c "import json;print(json.load(open('secrets.json'))['BOT_TOKEN'])")

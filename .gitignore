@@ -1,6 +1,7 @@
 node_modules/
 .wrangler/
 .dev.vars
+.cloudflare-token
 secrets.json
 secrets.*.json
 !secrets.example.json
