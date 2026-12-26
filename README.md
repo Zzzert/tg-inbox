@@ -42,6 +42,8 @@
 | `/reset` | 重置该用户的验证状态 |
 | `/info` | 查看用户 ID、验证、封禁、对话状态 |
 | `/cleanup` | 清理 180 天前的旧转发映射 |
+| `/unbind` | 解绑当前管理员；`/unbind 用户ID` 解绑指定管理员 |
+| `/admins` | 查看当前管理员 ID |
 | `/menu` | 打开机器人管理菜单 |
 | `/broadcast` | 向所有群组和私聊用户广播 |
 
@@ -206,6 +208,16 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 3. 看到“已绑定为管理员”即可。
 
 也可以重复执行 `/bind` 绑定多个管理员。
+
+### 解绑管理员
+
+- `/admins`：查看当前所有管理员 ID。
+- `/unbind`：用当前管理员账号发送，解绑自己。
+- `/unbind 123456789`：解绑指定用户 ID 的管理员。
+- 解绑最后一个管理员后，机器人不会再转发消息给任何人；用管理员账号发送 `/bind 你的ADMIN_CODE` 可以重新绑定。
+- 解绑不会改变 `/bind` 的绑定码。要作废旧绑定码，到 Cloudflare Worker 的 Secrets 里修改 `ADMIN_CODE`；旧码立即失效。
+
+> 建议先让新管理员账号 `/bind`，再解绑旧管理员，避免出现没有管理员的空档。
 
 ---
 

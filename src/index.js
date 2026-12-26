@@ -717,6 +717,16 @@ async function handleAdminPrivate(msg, env) {
   const pending = await takePending(env, msg.chat.id, msg.from.id);
   if (pending) { await applyPending(msg, env, pending, null); return; }
 
+  const unbindMatch = text.match(/^\/unbind(?:@\w+)?(?:\s+(-?\d+))?$/i);
+  if (unbindMatch) {
+    await handleAdminUnbind(msg, env, unbindMatch[1]);
+    return;
+  }
+  if (/^\/admins(?:@\w+)?$/i.test(text)) {
+    await handleListAdmins(msg, env);
+    return;
+  }
+
   const cmd = parseAdminCommand(text);
   if (cmd) {
     await handleAdminUserCommand(msg, env, cmd.cmd, cmd.arg);
@@ -746,8 +756,33 @@ async function handleAdminPrivate(msg, env) {
   }
 
   if (/^\/(start|help)(@\w+)?$/.test(text)) {
-    await send(env, msg.chat.id, '私聊转发机器人：\n• 别人私聊机器人 → 自动转发给你（带发送人）\n• 你左滑转发消息回复 → 直接发回给对方\n\n管理员指令（私聊机器人发送，或先回复转发消息再发送）：\n/ban — 封禁：回复转发消息，或 /ban 用户ID\n/unban — 解封：/unban 用户ID\n/close — 结束对话（回复转发消息）\n/open — 重新开启对话\n/trust — 永久免验证\n/reset — 重置验证\n/info — 查看用户信息\n/cleanup — 清理 180 天前的转发映射\n\n普通回复会直接发回给用户；/menu 打开管理菜单。', await bottomKeyboardMarkup(env));
+    await send(env, msg.chat.id, '私聊转发机器人：\n• 别人私聊机器人 → 自动转发给你（带发送人）\n• 你左滑转发消息回复 → 直接发回给对方\n\n管理员指令（私聊机器人发送，或先回复转发消息再发送）：\n/ban — 封禁：回复转发消息，或 /ban 用户ID\n/unban — 解封：/unban 用户ID\n/close — 结束对话（回复转发消息）\n/open — 重新开启对话\n/trust — 永久免验证\n/reset — 重置验证\n/info — 查看用户信息\n/cleanup — 清理 180 天前的转发映射\n/unbind — 解绑当前管理员（或 /unbind 用户ID）\n/admins — 查看当前管理员\n\n普通回复会直接发回给用户；/menu 打开管理菜单。', await bottomKeyboardMarkup(env));
     return;
+  }
+}
+
+async function handleListAdmins(msg, env) {
+  const ids = await getAdminIds(env);
+  await send(env, msg.chat.id, '当前管理员：\n' + (ids.length ? ids.map((id) => '• ' + id).join('\n') : '无'));
+}
+
+async function handleAdminUnbind(msg, env, arg) {
+  const ids = await getAdminIds(env);
+  const sender = msg.from.id;
+  const target = arg ? Number(arg) : sender;
+  if (!ids.some((x) => String(x) === String(target))) {
+    await send(env, msg.chat.id, '用户 ' + target + ' 不是管理员。\n当前管理员：' + (ids.length ? ids.join(', ') : '无'));
+    return;
+  }
+  const rest = ids.filter((x) => String(x) !== String(target));
+  await setSetting(env, 'admin_ids', JSON.stringify(rest));
+  const extra = { reply_markup: { remove_keyboard: true } };
+  if (String(target) === String(sender)) {
+    const msgText = '✅ 已解绑管理员 ' + target + '。' + (rest.length ? '\n剩余管理员：' + rest.join(', ') : '\n现在没有管理员了；用管理员账号发送 /bind 你的 ADMIN_CODE 可以重新绑定。');
+    await send(env, msg.chat.id, msgText, extra);
+  } else {
+    await send(env, msg.chat.id, '✅ 已解绑管理员 ' + target + '。' + (rest.length ? '\n剩余管理员：' + rest.join(', ') : '\n现在没有管理员了。'), extra);
+    await send(env, target, 'ℹ️ 你已被解除管理员绑定。', extra);
   }
 }
 
