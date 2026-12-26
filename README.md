@@ -2,6 +2,8 @@
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Zzzert/tg-inbox)
 
+**版本：0.01（固定，不随更新变化）**
+
 一个跑在 **Cloudflare Workers + D1** 上的 Telegram 机器人：私聊转发、Cloudflare Turnstile 人机验证、管理员指令、群管理菜单，全部不需要服务器。
 
 - 别人私聊机器人 → 消息（含媒体）转发到管理员 Telegram，带发送人。
@@ -220,26 +222,28 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 2. 群管理员发送 `/menu`。
 3. 按菜单提示操作。
 
-### 自定义底部按钮
-私聊管理员发送 `/menu` → **🕹 底部按钮**。每行一个按钮，格式：
+### 自定义底部按钮（仅管理员）
+私聊管理员发送 `/menu` → **🕹 底部按钮**，设置的是管理员快捷指令按钮。**这些按钮只显示在管理员自己的私聊底部，普通用户不会看到。**
+
+每行一个，格式：
 
 ```
-显示文字=点击后发送的内容
+显示文字=命令
 ```
 
 例如：
 
 ```
 菜单=/menu
+广播=/broadcast
 开始=/start
-帮助=/help
-咨询=我想咨询
 ```
 
-- 发送「清除」清空。
-- 保存后按钮会出现在管理员私聊底部；已验证用户会在验证通过或发送 `/start` 后看到。
-- 普通文字会作为一条消息发给管理员；`/` 开头的命令按钮在管理员私聊里生效，访客端只支持 `/start` 和 `/help`。
-- 群里的底部按钮仍是群管理菜单里的“🕹 设置底部按钮”，和私聊的全局按钮互不影响。
+也可以只写命令，例如 `/menu`。点按钮后会按命令执行。
+
+- 发送「清除」清空并移除底部键盘。
+- 管理员发送 `/start` 或 `/help` 时会重新显示这组按钮。
+- 群里的底部按钮仍在群管理菜单 → “🕹 设置底部按钮”，只作用于该群。
 
 ### 设置格式
 
@@ -250,7 +254,7 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 | 自定义指令 | 每行一条：`命令=回复内容`（如 `hello=你好`） |
 | 黑名单 / 过滤词 | 多个词用逗号或换行分隔 |
 | 群底部按钮 | 多个按钮用逗号或换行分隔 |
-| 私聊底部按钮 | 每行一个：`显示文字=点击后发送的内容` |
+| 管理员底部按钮 | 每行一个：`显示文字=命令`（仅管理员可见） |
 | 多管理员 | 数字 user id，多个用逗号分隔 |
 | 清空列表 | 发送 `清除` |
 
@@ -330,5 +334,6 @@ tg-inbox/
 ├─ .dev.vars.example
 ├─ .gitignore
 ├─ src/index.js
+├─ VERSION
 └─ README.md
 ```

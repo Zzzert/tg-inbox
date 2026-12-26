@@ -297,9 +297,6 @@ async function handlePrivate(msg, env, origin) {
   const user = await ensureUser(env, msg.from);
   if (!user || user.banned || user.closed) return;
 
-  const mapped = await mapBottomButton(env, text);
-  if (mapped) text = mapped;
-
   const verifyOn = (await getSetting(env, 'verify', '1')) !== '0';
   const verified = isVerifiedUser(user);
 
@@ -308,7 +305,7 @@ async function handlePrivate(msg, env, origin) {
     if (verifyOn && !verified) {
       await maybeSendVerification(msg, env, user, origin, true);
     } else {
-      await send(env, msg.chat.id, '请直接发送消息，管理员会收到。', await bottomKeyboardMarkup(env));
+      await send(env, msg.chat.id, '请直接发送消息，管理员会收到。');
     }
     return;
   }
@@ -321,7 +318,7 @@ async function handlePrivate(msg, env, origin) {
 
   if (text.startsWith('/')) {
     if (/^\/help(@\w+)?(\s|$)/.test(text)) {
-      await send(env, msg.chat.id, '请直接发送消息，管理员会收到。', await bottomKeyboardMarkup(env));
+      await send(env, msg.chat.id, '请直接发送消息，管理员会收到。');
     }
     return;
   }
@@ -435,7 +432,7 @@ async function verifyUserAndForward(env, userId) {
   const changed = (claim && claim.meta && claim.meta.changes) || 0;
   if (!changed) return false;
 
-  await send(env, userId, '✅ 验证通过，5 分钟内可以直接发送消息。过期后请再次发送 /start 重新验证。', await bottomKeyboardMarkup(env));
+  await send(env, userId, '✅ 验证通过，5 分钟内可以直接发送消息。过期后请再次发送 /start 重新验证。');
   return true;
 }
 
@@ -749,7 +746,7 @@ async function handleAdminPrivate(msg, env) {
   }
 
   if (/^\/(start|help)(@\w+)?$/.test(text)) {
-    await send(env, msg.chat.id, '私聊转发机器人：\n• 别人私聊机器人 → 自动转发给你（带发送人）\n• 你左滑转发消息回复 → 直接发回给对方\n\n管理员指令（私聊机器人发送，或先回复转发消息再发送）：\n/ban — 封禁：回复转发消息，或 /ban 用户ID\n/unban — 解封：/unban 用户ID\n/close — 结束对话（回复转发消息）\n/open — 重新开启对话\n/trust — 永久免验证\n/reset — 重置验证\n/info — 查看用户信息\n/cleanup — 清理 180 天前的转发映射\n\n普通回复会直接发回给用户；/menu 打开管理菜单。');
+    await send(env, msg.chat.id, '私聊转发机器人：\n• 别人私聊机器人 → 自动转发给你（带发送人）\n• 你左滑转发消息回复 → 直接发回给对方\n\n管理员指令（私聊机器人发送，或先回复转发消息再发送）：\n/ban — 封禁：回复转发消息，或 /ban 用户ID\n/unban — 解封：/unban 用户ID\n/close — 结束对话（回复转发消息）\n/open — 重新开启对话\n/trust — 永久免验证\n/reset — 重置验证\n/info — 查看用户信息\n/cleanup — 清理 180 天前的转发映射\n\n普通回复会直接发回给用户；/menu 打开管理菜单。', await bottomKeyboardMarkup(env));
     return;
   }
 }
@@ -1174,7 +1171,7 @@ async function handleCallback(cq, env) {
   }
   if (action === 'bottom_buttons') {
     if (scope !== 'private') { await send(env, chat.id, '群组底部按钮请在群管理菜单里设置。'); return; }
-    await promptInput(env, chat.id, userId, 'bottom_buttons', '请发送底部按钮，每行一个。\n格式：显示文字=点击后发送的内容\n例如：\n开始=/start\n帮助=/help\n咨询=我想咨询\n注意：按钮会显示在管理员和已验证用户的聊天底部；用户端只支持 /start 和 /help，其他 / 命令仅管理员有效。发送「清除」清空。', hdrOpts);
+    await promptInput(env, chat.id, userId, 'bottom_buttons', '请发送管理员快捷指令按钮，每行一个。\n格式：显示文字=命令\n例如：\n菜单=/menu\n广播=/broadcast\n也可以只写命令，例如 /menu。\n这组按钮只会显示在管理员私聊底部。发送「清除」清空。', hdrOpts);
     return;
   }
   if (action === 'verify') {
@@ -1222,7 +1219,11 @@ async function applyPending(msg, env, action, group) {
     const btns = parseBottomButtonInput(text);
     await setSetting(env, 'bottom_buttons', JSON.stringify(btns));
     await send(env, chatId, '✅ 底部按钮已保存（' + btns.length + ' 个）。', base);
-    if (btns.length) await send(env, chatId, '👇 底部按钮已更新：', { reply_markup: buildReplyKeyboard(btns) });
+    if (btns.length) {
+      await send(env, chatId, '👇 底部按钮已更新：', { reply_markup: buildReplyKeyboard(btns) });
+    } else {
+      await send(env, chatId, '已清除底部按钮。', { reply_markup: { remove_keyboard: true } });
+    }
     return;
   }
 
