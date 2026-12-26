@@ -6,7 +6,7 @@
 
 - 别人私聊机器人 → 消息（含媒体）转发到管理员 Telegram，带发送人。
 - 管理员左滑转发消息回复 → 自动发回原用户。
-- 新用户先完成 **Cloudflare Turnstile** 人机验证（未配置时自动回退到本地算术题），挡住广告和机器人。
+- 新用户必须先发送 `/start`，完成 **Cloudflare Turnstile** 人机验证（未配置时自动回退到本地算术题），挡住广告和机器人。
 - 群管理：欢迎语、进群欢迎、自动回复、指令、黑名单、过滤、广播、统计、多管理员等。
 
 ---
@@ -21,8 +21,9 @@
 
 ### 人机验证
 - 默认方式：**Cloudflare Turnstile**。新用户第一次私聊，机器人发送一个 Mini App 按钮；打开后完成 Cloudflare 验证，验证通过才转发消息。
-- 验证不通过时不会打扰管理员；验证通过后会自动发出刚才待转发的消息。
-- 验证有效期 30 天；管理员可用 `/trust` 永久信任，用 `/reset` 重置。
+- 只有 `/start` 能触发验证；未验证时直接发消息不会转发，只会收到“请先 /start”的提醒。
+- 验证通过后 **5 分钟内**可以发消息；过期后需要再次发送 `/start` 重新验证。
+- 验证按钮链接本身也 5 分钟内有效。管理员可用 `/trust` 永久信任，用 `/reset` 重置。
 - 可在私聊里发送 `/menu` → **新人验证** 开启或关闭。
 - 如果没配置 `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY`，会自动回退到本地算术题按钮，不依赖外部接口。
 
@@ -172,7 +173,7 @@ bash deploy.sh
    - `TURNSTILE_SECRET_KEY`
 5. 重新部署。
 
-验证页面由 Worker 自己提供：`https://<你的 Worker 域名>/verify`。机器人会给新用户发送打开这个页面的按钮，验证通过后自动继续。
+验证页面由 Worker 自己提供：`https://<你的 Worker 域名>/verify`。机器人会在用户发送 `/start` 时给出打开页面的按钮；验证链接和验证后的授权都只有 5 分钟有效。
 
 > 不设置这两个值时会自动回退到本地算术题验证。使用 Turnstile 时，组件 Hostname 必须包含你的 Worker 域名。
 
@@ -209,7 +210,7 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 ## 📖 使用说明
 
 ### 私聊转发 + 验证
-1. 新用户私聊机器人，先收到验证按钮；打开并完成 Cloudflare Turnstile 后，刚才发出的消息会转发给管理员。（未配置 Turnstile 时是算术题按钮。）
+1. 新用户先发送 `/start`，机器人发送验证按钮；打开并完成 Cloudflare Turnstile 后，5 分钟内可以直接发消息给管理员。（未配置 Turnstile 时是算术题按钮。）
 2. 之后用户直接发消息即可。
 3. 管理员在 Telegram 里**左滑**转发消息 → 回复 → 机器人把回复发回给用户。
 4. 管理员回复 `/ban`、`/close` 等指令时，指令不会发给用户，而是对这条转发消息对应的用户生效。
@@ -283,7 +284,7 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 确认：① 群 ID 正确；② 机器人是群管理员；③ BotFather 里已关闭 Group Privacy；④ 发送 `/menu` 的人本身是群管理员。
 
 **Q4：新用户一直不转发？**
-默认开启了“新人验证”。让用户点按钮完成 Cloudflare Turnstile（没配置 Turnstile 时是算术题）；或者管理员在私聊 `/menu` → **新人验证** 关闭；或者回复转发消息发 `/trust` 永久信任。
+默认开启了“新人验证”。让用户先发 `/start` 再点按钮完成 Cloudflare Turnstile（没配置 Turnstile 时是算术题）；或者管理员在私聊 `/menu` → **新人验证** 关闭；或者回复转发消息发 `/trust` 永久信任。
 
 **Q5：截图里的 hCaptcha 人机验证还在？**
 那是旧机器人留在聊天记录里的按钮，不是这个项目生成的。在 Telegram 里清空与机器人的旧聊天记录即可。
@@ -313,7 +314,8 @@ Telegram Bot API 有文件大小限制；超过限制的文件无法转发。
 - 广播会发送给所有已知群组和私聊过机器人的用户，发送有间隔，避免触发频率限制。
 - “企业账号”目前只保存开关状态，完整的 Telegram Business 能力需要另外接入。
 - 统计按 UTC 日期记录。
-- 验证默认 30 天有效；到期后需要重新验证，管理员 `/trust` 可永久免验证。
+- 验证授权 5 分钟有效；到期后需要再次发送 `/start` 重新验证，管理员 `/trust` 可永久免验证。
+- 普通消息不会触发验证；必须由用户先发送 `/start`。
 - 使用 Cloudflare Turnstile 时，Turnstile 组件的域名必须包含你的 Worker 域名，否则页面会提示验证失败。
 
 ## 目录

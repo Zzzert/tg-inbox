@@ -65,3 +65,9 @@ CREATE TABLE IF NOT EXISTS users (
   first_seen INTEGER,
   last_seen INTEGER
 );
+
+-- 未验证用户的 /start 提醒节流
+CREATE TABLE IF NOT EXISTS verify_reminders (
+  user_id INTEGER PRIMARY KEY,
+  last_at INTEGER
+);

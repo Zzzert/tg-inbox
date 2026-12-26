@@ -3,6 +3,7 @@
 // 群组：欢迎语、自动回复、过滤、指令、黑名单、统计、多管理员、广播等
 
 const TG = 'https://api.telegram.org';
+const VERIFY_TTL_SECONDS = 300;
 
 const json = (data, status) =>
   new Response(JSON.stringify(data), {
@@ -302,21 +303,26 @@ async function handlePrivate(msg, env, origin) {
   const verifyOn = (await getSetting(env, 'verify', '1')) !== '0';
   const verified = isVerifiedUser(user);
 
-  if (text.startsWith('/')) {
-    if (/^\/(start|help)(@\w+)?(\s|$)/.test(text)) {
-      if (verifyOn && !verified) {
-        await maybeSendVerification(msg, env, user, origin);
-      } else {
-        await send(env, msg.chat.id, '请直接发送消息，管理员会收到。', await bottomKeyboardMarkup(env));
-      }
+  // 只有 /start 可以触发人机验证
+  if (/^\/start(@\w+)?(\s|$)/.test(text)) {
+    if (verifyOn && !verified) {
+      await maybeSendVerification(msg, env, user, origin, true);
+    } else {
+      await send(env, msg.chat.id, '请直接发送消息，管理员会收到。', await bottomKeyboardMarkup(env));
     }
     return;
   }
 
+  // 未验证用户发普通消息：只提醒发 /start，不转发、不触发验证
   if (verifyOn && !verified) {
-    await env.DB.prepare('UPDATE users SET pending_msg_id = ?, last_seen = ? WHERE user_id = ?')
-      .bind(msg.message_id, nowSec(), userId).run();
-    await maybeSendVerification(msg, env, user, origin);
+    await sendVerifyReminder(msg, env, user);
+    return;
+  }
+
+  if (text.startsWith('/')) {
+    if (/^\/help(@\w+)?(\s|$)/.test(text)) {
+      await send(env, msg.chat.id, '请直接发送消息，管理员会收到。', await bottomKeyboardMarkup(env));
+    }
     return;
   }
 
@@ -339,7 +345,7 @@ function isVerifiedUser(user) {
   if (!user) return false;
   if (user.trusted) return true;
   if (!user.verified_at) return false;
-  return (nowSec() - user.verified_at) < 30 * 86400;
+  return (nowSec() - user.verified_at) < VERIFY_TTL_SECONDS;
 }
 
 function secureRandInt(min, max) {
@@ -362,6 +368,7 @@ function makeMathQuestion(userId) {
   const a = secureRandInt(2, 9);
   const b = secureRandInt(2, 9);
   const ans = a + b;
+  const exp = nowSec() + VERIFY_TTL_SECONDS;
   const opts = new Set([ans]);
   while (opts.size < 4) {
     const delta = secureRandInt(1, 6) * (secureRandInt(0, 1) ? 1 : -1);
@@ -375,7 +382,7 @@ function makeMathQuestion(userId) {
     for (let j = i; j < Math.min(i + 2, values.length); j++) {
       row.push({
         text: String(values[j]),
-        callback_data: 'v:' + userId + ':' + (values[j] === ans ? '1' : '0'),
+        callback_data: 'v:' + userId + ':' + (values[j] === ans ? '1' : '0') + ':' + exp,
       });
     }
     buttons.push(row);
@@ -383,45 +390,52 @@ function makeMathQuestion(userId) {
   return { text: a + ' + ' + b + ' = ?（点选正确答案）', buttons: buttons };
 }
 
-async function maybeSendVerification(msg, env, user, origin) {
+async function maybeSendVerification(msg, env, user, origin, force) {
   const now = nowSec();
-  if (user.verify_sent_at && now - user.verify_sent_at < 60) return;
+  if (force) {
+    if (user.verify_sent_at && now - user.verify_sent_at < 10) return;
+  } else if (user.verify_sent_at && now - user.verify_sent_at < 60) {
+    return;
+  }
 
   if (env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY && origin) {
-    const url = origin.replace(/\/+$/, '') + '/verify';
-    await send(env, msg.chat.id, '🛡 为防止广告和机器人骚扰，请先完成 Cloudflare 人机验证。\n点下面的按钮，在打开的页面里点一下验证即可。', {
+    const challenge = await signVerifyToken(env, user.user_id);
+    const url = origin.replace(/\/+$/, '') + '/verify?t=' + encodeURIComponent(challenge);
+    await send(env, msg.chat.id, '🛡 为防止广告和机器人骚扰，请先完成 Cloudflare 人机验证。\n点下面的按钮，在打开的页面里完成验证。此验证链接 5 分钟内有效。', {
       reply_markup: { inline_keyboard: [[{ text: '🛡 打开 Cloudflare 验证', web_app: { url: url } }]] },
     });
   } else {
     const q = makeMathQuestion(user.user_id);
-    await send(env, msg.chat.id, '🛡 为防止广告骚扰，请先完成一个简单验证：\n' + q.text, {
+    await send(env, msg.chat.id, '🛡 为防止广告骚扰，请先完成一个简单验证（5 分钟内有效）：\n' + q.text, {
       reply_markup: { inline_keyboard: q.buttons },
     });
   }
   await env.DB.prepare('UPDATE users SET verify_sent_at = ? WHERE user_id = ?').bind(now, user.user_id).run();
 }
 
+async function sendVerifyReminder(msg, env, user) {
+  const now = nowSec();
+  const row = await env.DB.prepare('SELECT last_at FROM verify_reminders WHERE user_id = ?').bind(user.user_id).first();
+  if (row && now - row.last_at < 60) return;
+  await env.DB.prepare(
+    'INSERT INTO verify_reminders (user_id,last_at) VALUES (?,?) ' +
+    'ON CONFLICT(user_id) DO UPDATE SET last_at = excluded.last_at'
+  ).bind(user.user_id, now).run();
+  await send(env, msg.chat.id, '请先发送 /start 完成人机验证；验证通过后 5 分钟内可以发送消息。');
+}
+
 async function verifyUserAndForward(env, userId) {
   const now = nowSec();
-  const cutoff = now - 30 * 86400;
+  const cutoff = now - VERIFY_TTL_SECONDS;
   // 原子地占用一次验证机会，避免重复点击导致重复转发
   const claim = await env.DB.prepare(
-    'UPDATE users SET verified_at = ?, verify_sent_at = 0, last_seen = ? ' +
+    'UPDATE users SET verified_at = ?, verify_sent_at = 0, pending_msg_id = NULL, last_seen = ? ' +
     'WHERE user_id = ? AND trusted = 0 AND (verified_at = 0 OR verified_at < ?)'
   ).bind(now, now, userId, cutoff).run();
   const changed = (claim && claim.meta && claim.meta.changes) || 0;
   if (!changed) return false;
 
-  const user = await env.DB.prepare('SELECT pending_msg_id FROM users WHERE user_id = ?').bind(userId).first();
-  const pending = user && user.pending_msg_id;
-  await env.DB.prepare('UPDATE users SET pending_msg_id = NULL WHERE user_id = ?').bind(userId).run();
-  const kb = await bottomKeyboardMarkup(env);
-  if (pending) {
-    await send(env, userId, '✅ 验证通过，正在发送你刚才的消息。', kb);
-    await forwardToAdminsRaw(env, userId, pending, userId);
-  } else {
-    await send(env, userId, '✅ 验证通过，现在可以发送消息了。', kb);
-  }
+  await send(env, userId, '✅ 验证通过，5 分钟内可以直接发送消息。过期后请再次发送 /start 重新验证。', await bottomKeyboardMarkup(env));
   return true;
 }
 
@@ -430,10 +444,16 @@ async function handleVerifyCallback(cq, env) {
   const parts = data.split(':');
   const targetId = Number(parts[1]);
   const correct = parts[2] === '1';
+  const exp = Number(parts[3] || 0);
   const clickerId = cq.from.id;
 
   if (!targetId || clickerId !== targetId) {
     await tgSafe(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '这不是你的验证。' });
+    return;
+  }
+
+  if (!exp || exp < nowSec()) {
+    await tgSafe(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '验证已过期，请再次发送 /start。' });
     return;
   }
 
@@ -466,6 +486,32 @@ function timingSafeEqualHex(a, b) {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+async function signVerifyToken(env, userId) {
+  const exp = nowSec() + VERIFY_TTL_SECONDS;
+  const msg = userId + '.' + exp;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(env.BOT_TOKEN), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(msg));
+  const hex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  return msg + '.' + hex;
+}
+
+async function verifyVerifyToken(env, token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return null;
+  const userId = Number(parts[0]);
+  const exp = Number(parts[1]);
+  const sig = parts[2];
+  if (!userId || !exp || exp < nowSec()) return null;
+  const msg = userId + '.' + exp;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(env.BOT_TOKEN), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const calc = await crypto.subtle.sign('HMAC', key, enc.encode(msg));
+  const hex = Array.from(new Uint8Array(calc)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  if (!timingSafeEqualHex(hex, sig)) return null;
+  return userId;
 }
 
 async function validateInitData(initData, botToken) {
@@ -518,6 +564,10 @@ async function handleTurnstileVerify(request, env) {
     if (!user) return json({ ok: false, error: 'Telegram 身份校验失败，请从机器人聊天里重新打开' }, 401);
     const userId = Number(user.id);
     if (!userId) return json({ ok: false, error: '用户身份无效' }, 401);
+
+    const challengeUserId = await verifyVerifyToken(env, String(body.challenge || ''));
+    if (!challengeUserId) return json({ ok: false, error: '验证链接已过期，请回到聊天发送 /start 重新获取' }, 400);
+    if (Number(challengeUserId) !== userId) return json({ ok: false, error: '验证链接与当前账号不匹配' }, 401);
 
     const row = await env.DB.prepare('SELECT * FROM users WHERE user_id = ?').bind(userId).first();
     if (!row) return json({ ok: false, error: '请先给机器人发一条消息，再点验证按钮' }, 400);
@@ -579,10 +629,12 @@ function serveVerifyPage(env) {
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script>
   var siteKey = ${siteKeyJson};
+  var challenge = new URLSearchParams(location.search).get('t') || '';
   var cfToken = '';
   var msgEl = document.getElementById('msg');
   var goEl = document.getElementById('go');
   function show(t, ok) { msgEl.textContent = t || ''; msgEl.className = ok ? 'ok' : ''; }
+  if (!challenge) show('请回到机器人聊天，发送 /start 获取验证按钮。');
   function initTurnstile() {
     if (!window.turnstile) { show('Cloudflare 验证组件加载失败，请刷新重试。'); return; }
     turnstile.render('#cf', {
@@ -599,13 +651,14 @@ function serveVerifyPage(env) {
     var initData = '';
     try { initData = (window.Telegram && Telegram.WebApp && Telegram.WebApp.initData) || ''; } catch (e) {}
     if (!initData) { show('请在 Telegram 中打开本页面。'); return; }
+    if (!challenge) { show('验证链接无效，请回到机器人聊天发送 /start。'); return; }
     if (!cfToken) { show('请先完成上面的验证。'); return; }
     goEl.disabled = true;
     show('正在验证...');
     fetch('/api/turnstile', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ initData: initData, token: cfToken })
+      body: JSON.stringify({ initData: initData, token: cfToken, challenge: challenge })
     }).then(function (r) { return r.json().catch(function () { return {}; }); }).then(function (data) {
       if (data && data.ok) {
         show('✅ 验证通过，请返回 Telegram。', true);
