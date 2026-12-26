@@ -1121,7 +1121,7 @@ async function handleCallback(cq, env) {
   }
   if (action === 'bottom_buttons') {
     if (scope !== 'private') { await send(env, chat.id, '群组底部按钮请在群管理菜单里设置。'); return; }
-    await promptInput(env, chat.id, userId, 'bottom_buttons', '请发送底部按钮，每行一个。\n格式：显示文字=点击后发送的内容\n例如：\n菜单=/menu\n开始=/start\n帮助=/help\n普通文字也可以（点击后发送这句话）。发送「清除」清空。', hdrOpts);
+    await promptInput(env, chat.id, userId, 'bottom_buttons', '请发送底部按钮，每行一个。\n格式：显示文字=点击后发送的内容\n例如：\n开始=/start\n帮助=/help\n咨询=我想咨询\n注意：按钮会显示在管理员和已验证用户的聊天底部；用户端只支持 /start 和 /help，其他 / 命令仅管理员有效。发送「清除」清空。', hdrOpts);
     return;
   }
   if (action === 'verify') {
