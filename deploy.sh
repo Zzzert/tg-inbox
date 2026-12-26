@@ -62,6 +62,8 @@ fi
 
 if grep -q 'REPLACE_WITH_DATABASE_ID' wrangler.toml; then
   sed -i "s/REPLACE_WITH_DATABASE_ID/$ID/" wrangler.toml
+elif ! grep -q '^\[\[d1_databases\]\]' wrangler.toml; then
+  printf '\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "tg-inbox"\ndatabase_id = "%s"\n' "$ID" >> wrangler.toml
 fi
 echo "database_id = $ID"
 

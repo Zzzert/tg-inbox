@@ -50,3 +50,18 @@ CREATE TABLE IF NOT EXISTS stats (
   msgs INTEGER DEFAULT 0,
   PRIMARY KEY (chat_id, day)
 );
+
+-- 私聊用户状态（本地人机验证 / 封禁 / 关闭对话 / 待转发消息）
+CREATE TABLE IF NOT EXISTS users (
+  user_id INTEGER PRIMARY KEY,
+  name TEXT,
+  username TEXT,
+  verified_at INTEGER DEFAULT 0,
+  trusted INTEGER DEFAULT 0,
+  banned INTEGER DEFAULT 0,
+  closed INTEGER DEFAULT 0,
+  verify_sent_at INTEGER DEFAULT 0,
+  pending_msg_id INTEGER,
+  first_seen INTEGER,
+  last_seen INTEGER
+);

@@ -13,7 +13,11 @@ const json = (data, status) =>
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (request.method === 'POST' && env.WEBHOOK_PATH && url.pathname === '/webhook/' + env.WEBHOOK_PATH) {
+    const webhookPath = env.WEBHOOK_PATH ? '/webhook/' + env.WEBHOOK_PATH : '/webhook';
+    const isWebhook = request.method === 'POST' && (
+      url.pathname === webhookPath || (!env.WEBHOOK_PATH && url.pathname === '/')
+    );
+    if (isWebhook) {
       if (env.TG_SECRET && request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== env.TG_SECRET) {
         return new Response('forbidden', { status: 403 });
       }
@@ -217,36 +221,190 @@ async function handlePrivate(msg, env) {
   }
 
   const guest = await getSetting(env, 'guest', '1');
-  if (guest !== '0') await forwardToAdmins(msg, env);
+  if (guest === '0') return;
+
+  const user = await ensureUser(env, msg.from);
+  if (!user || user.banned || user.closed) return;
+
+  const verifyOn = (await getSetting(env, 'verify', '1')) !== '0';
+  const verified = isVerifiedUser(user);
+
+  if (text.startsWith('/')) {
+    if (/^\/start(@\w+)?(\s|$)/.test(text)) {
+      if (verifyOn && !verified) {
+        await maybeSendVerification(msg, env, user);
+      } else {
+        await send(env, msg.chat.id, '请直接发送消息，管理员会收到。');
+      }
+    }
+    return;
+  }
+
+  if (verifyOn && !verified) {
+    await env.DB.prepare('UPDATE users SET pending_msg_id = ?, last_seen = ? WHERE user_id = ?')
+      .bind(msg.message_id, nowSec(), userId).run();
+    await maybeSendVerification(msg, env, user);
+    return;
+  }
+
+  await forwardToAdmins(msg, env);
+}
+
+// ---------- 私聊用户状态 / 本地数学验证 ----------
+
+async function ensureUser(env, from) {
+  const now = nowSec();
+  const name = [from.first_name, from.last_name].filter(Boolean).join(' ') || from.username || '';
+  await env.DB.prepare(
+    'INSERT INTO users (user_id, name, username, first_seen, last_seen) VALUES (?,?,?,?,?) ' +
+    'ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, username = excluded.username, last_seen = excluded.last_seen'
+  ).bind(from.id, name, from.username || '', now, now).run();
+  return env.DB.prepare('SELECT * FROM users WHERE user_id = ?').bind(from.id).first();
+}
+
+function isVerifiedUser(user) {
+  if (!user) return false;
+  if (user.trusted) return true;
+  if (!user.verified_at) return false;
+  return (nowSec() - user.verified_at) < 30 * 86400;
+}
+
+function secureRandInt(min, max) {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return min + (buf[0] % (max - min + 1));
+}
+
+function shuffled(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = secureRandInt(0, i);
+    const t = arr[i];
+    arr[i] = arr[j];
+    arr[j] = t;
+  }
+  return arr;
+}
+
+function makeMathQuestion(userId) {
+  const a = secureRandInt(2, 9);
+  const b = secureRandInt(2, 9);
+  const ans = a + b;
+  const opts = new Set([ans]);
+  while (opts.size < 4) {
+    const delta = secureRandInt(1, 6) * (secureRandInt(0, 1) ? 1 : -1);
+    const v = ans + delta;
+    if (v > 0) opts.add(v);
+  }
+  const values = shuffled(Array.from(opts));
+  const buttons = [];
+  for (let i = 0; i < values.length; i += 2) {
+    const row = [];
+    for (let j = i; j < Math.min(i + 2, values.length); j++) {
+      row.push({
+        text: String(values[j]),
+        callback_data: 'v:' + userId + ':' + (values[j] === ans ? '1' : '0'),
+      });
+    }
+    buttons.push(row);
+  }
+  return { text: a + ' + ' + b + ' = ?（点选正确答案）', buttons: buttons };
+}
+
+async function maybeSendVerification(msg, env, user) {
+  const now = nowSec();
+  if (user.verify_sent_at && now - user.verify_sent_at < 60) return;
+  const q = makeMathQuestion(user.user_id);
+  await send(env, msg.chat.id, '🛡 为防止广告骚扰，请先完成一个简单验证：\n' + q.text, {
+    reply_markup: { inline_keyboard: q.buttons },
+  });
+  await env.DB.prepare('UPDATE users SET verify_sent_at = ? WHERE user_id = ?').bind(now, user.user_id).run();
+}
+
+async function verifyUserAndForward(env, userId) {
+  const now = nowSec();
+  const cutoff = now - 30 * 86400;
+  // 原子地占用一次验证机会，避免重复点击导致重复转发
+  const claim = await env.DB.prepare(
+    'UPDATE users SET verified_at = ?, verify_sent_at = 0, last_seen = ? ' +
+    'WHERE user_id = ? AND trusted = 0 AND (verified_at = 0 OR verified_at < ?)'
+  ).bind(now, now, userId, cutoff).run();
+  const changed = (claim && claim.meta && claim.meta.changes) || 0;
+  if (!changed) return false;
+
+  const user = await env.DB.prepare('SELECT pending_msg_id FROM users WHERE user_id = ?').bind(userId).first();
+  const pending = user && user.pending_msg_id;
+  await env.DB.prepare('UPDATE users SET pending_msg_id = NULL WHERE user_id = ?').bind(userId).run();
+  if (pending) {
+    await send(env, userId, '✅ 验证通过，正在发送你刚才的消息。');
+    await forwardToAdminsRaw(env, userId, pending, userId);
+  } else {
+    await send(env, userId, '✅ 验证通过，现在可以发送消息了。');
+  }
+  return true;
+}
+
+async function handleVerifyCallback(cq, env) {
+  const data = cq.data || '';
+  const parts = data.split(':');
+  const targetId = Number(parts[1]);
+  const correct = parts[2] === '1';
+  const clickerId = cq.from.id;
+
+  if (!targetId || clickerId !== targetId) {
+    await tgSafe(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '这不是你的验证。' });
+    return;
+  }
+
+  const user = await env.DB.prepare('SELECT * FROM users WHERE user_id = ?').bind(clickerId).first();
+  if (user && isVerifiedUser(user)) {
+    await tgSafe(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '已经验证过了。' });
+    return;
+  }
+
+  if (!correct) {
+    await tgSafe(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '❌ 答案不对，再试一次。' });
+    return;
+  }
+
+  await tgSafe(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '✅ 验证通过' });
+  if (cq.message) {
+    await tgSafe(env, 'editMessageReplyMarkup', {
+      chat_id: cq.message.chat.id,
+      message_id: cq.message.message_id,
+      reply_markup: { inline_keyboard: [] },
+    });
+  }
+  await verifyUserAndForward(env, clickerId);
 }
 
 async function forwardToAdmins(msg, env) {
+  return forwardToAdminsRaw(env, msg.chat.id, msg.message_id, msg.from.id);
+}
+
+async function forwardToAdminsRaw(env, fromChatId, messageId, fromUserId) {
   const ids = await getAdminIds(env);
-  if (!ids.length) return;
+  if (!ids.length) return 0;
   const now = nowSec();
+  let ok = 0;
   for (const adminId of ids) {
-    if (String(adminId) === String(msg.from.id)) continue;
+    if (String(adminId) === String(fromUserId)) continue;
     try {
       const fm = await tg(env, 'forwardMessage', {
         chat_id: adminId,
-        from_chat_id: msg.chat.id,
-        message_id: msg.message_id,
+        from_chat_id: fromChatId,
+        message_id: messageId,
       });
       await env.DB.prepare(
         'INSERT INTO relay_map (admin_chat_id, admin_message_id, user_chat_id, user_message_id, created_at) VALUES (?,?,?,?,?)'
-      ).bind(adminId, fm.message_id, msg.chat.id, msg.message_id, now).run();
+      ).bind(adminId, fm.message_id, fromChatId, messageId, now).run();
+      ok++;
     } catch (e) {}
   }
+  return ok;
 }
 
 async function handleAdminPrivate(msg, env) {
   const text = msg.text || '';
-
-  // 管理员对转发消息的回复 -> 发回原用户
-  if (msg.reply_to_message) {
-    const handled = await handleAdminReply(msg, env);
-    if (handled) return;
-  }
 
   if (text === '取消') {
     await clearPending(env, msg.chat.id, msg.from.id);
@@ -256,6 +414,18 @@ async function handleAdminPrivate(msg, env) {
 
   const pending = await takePending(env, msg.chat.id, msg.from.id);
   if (pending) { await applyPending(msg, env, pending, null); return; }
+
+  const cmd = parseAdminCommand(text);
+  if (cmd) {
+    await handleAdminUserCommand(msg, env, cmd.cmd, cmd.arg);
+    return;
+  }
+
+  // 管理员对转发消息的回复 -> 发回原用户
+  if (msg.reply_to_message) {
+    const handled = await handleAdminReply(msg, env);
+    if (handled) return;
+  }
 
   if (/^\/(menu|admin)(@\w+)?$/.test(text)) {
     await send(env, msg.chat.id, '🛠 机器人管理', { reply_markup: mainMenu('private') });
@@ -274,7 +444,91 @@ async function handleAdminPrivate(msg, env) {
   }
 
   if (/^\/(start|help)(@\w+)?$/.test(text)) {
-    await send(env, msg.chat.id, '私聊转发机器人：\n• 别人私聊机器人 → 自动转发给你（带发送人）\n• 你左滑转发消息回复 → 直接发回给对方\n• 管理菜单：/menu\n• 绑定管理员：/bind 绑定码');
+    await send(env, msg.chat.id, '私聊转发机器人：\n• 别人私聊机器人 → 自动转发给你（带发送人）\n• 你左滑转发消息回复 → 直接发回给对方\n• 管理员指令（回复转发消息）：/ban /unban /close /open /trust /reset /info /cleanup\n• 管理菜单：/menu\n• 绑定管理员：/bind 绑定码');
+    return;
+  }
+}
+
+function parseAdminCommand(text) {
+  const m = String(text || '').match(/^\/(ban|unban|close|open|trust|reset|info|cleanup)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
+  return m ? { cmd: m[1].toLowerCase(), arg: (m[2] || '').trim() } : null;
+}
+
+async function resolveAdminTarget(msg, arg, env) {
+  if (msg.reply_to_message) {
+    const row = await env.DB.prepare(
+      'SELECT user_chat_id FROM relay_map WHERE admin_chat_id = ? AND admin_message_id = ? ORDER BY id DESC LIMIT 1'
+    ).bind(msg.chat.id, msg.reply_to_message.message_id).first();
+    if (row) return row.user_chat_id;
+  }
+  const m = String(arg || '').match(/(-?\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+async function handleAdminUserCommand(msg, env, cmd, arg) {
+  if (cmd === 'cleanup') {
+    const cutoff = nowSec() - 180 * 86400;
+    const res = await env.DB.prepare('DELETE FROM relay_map WHERE created_at < ?').bind(cutoff).run();
+    const n = (res && res.meta && res.meta.changes) || 0;
+    await send(env, msg.chat.id, '🧹 已清理 ' + n + ' 条超过 180 天的转发映射。');
+    return;
+  }
+
+  const target = await resolveAdminTarget(msg, arg, env);
+  if (!target) {
+    await send(env, msg.chat.id, '请回复一条转发消息，或带上用户 ID。例如：/' + cmd + ' 123456789');
+    return;
+  }
+
+  const now = nowSec();
+  await env.DB.prepare('INSERT OR IGNORE INTO users (user_id, first_seen, last_seen) VALUES (?,?,?)').bind(target, now, now).run();
+  const user = await env.DB.prepare('SELECT * FROM users WHERE user_id = ?').bind(target).first();
+
+  if (cmd === 'ban') {
+    await env.DB.prepare('UPDATE users SET banned = 1, last_seen = ? WHERE user_id = ?').bind(now, target).run();
+    await send(env, msg.chat.id, '🚫 已封禁用户 ' + target + '。');
+    return;
+  }
+  if (cmd === 'unban') {
+    await env.DB.prepare('UPDATE users SET banned = 0, last_seen = ? WHERE user_id = ?').bind(now, target).run();
+    await send(env, msg.chat.id, '✅ 已解封用户 ' + target + '。');
+    return;
+  }
+  if (cmd === 'close') {
+    await env.DB.prepare('UPDATE users SET closed = 1 WHERE user_id = ?').bind(target).run();
+    await send(env, target, '本次对话已结束，如需继续请联系管理员。');
+    await send(env, msg.chat.id, '✅ 已关闭与用户 ' + target + ' 的对话。');
+    return;
+  }
+  if (cmd === 'open') {
+    await env.DB.prepare('UPDATE users SET closed = 0 WHERE user_id = ?').bind(target).run();
+    await send(env, target, '管理员已重新开启对话。');
+    await send(env, msg.chat.id, '✅ 已重新开启与用户 ' + target + ' 的对话。');
+    return;
+  }
+  if (cmd === 'trust') {
+    await env.DB.prepare('UPDATE users SET trusted = 1, verified_at = ? WHERE user_id = ?').bind(now, target).run();
+    await send(env, msg.chat.id, '🌟 已永久信任用户 ' + target + '（免验证）。');
+    return;
+  }
+  if (cmd === 'reset') {
+    await env.DB.prepare('UPDATE users SET verified_at = 0, trusted = 0, verify_sent_at = 0, pending_msg_id = NULL WHERE user_id = ?').bind(target).run();
+    await send(env, msg.chat.id, '🔄 已重置用户 ' + target + ' 的验证状态。');
+    return;
+  }
+  if (cmd === 'info') {
+    const verified = isVerifiedUser(user);
+    const lines = [
+      '👤 用户信息',
+      'ID: ' + target,
+      '名称: ' + ((user && user.name) || '未知'),
+      user && user.username ? '用户名: @' + user.username : null,
+      '验证: ' + (user && user.trusted ? '🌟 永久信任' : (verified ? '✅ 已验证' : '❌ 未验证')),
+      '封禁: ' + (user && user.banned ? '🚫 已封禁' : '✅ 正常'),
+      '对话: ' + (user && user.closed ? '🔒 已关闭' : '✅ 开启'),
+      '链接: tg://user?id=' + target,
+    ].filter(Boolean);
+    await send(env, msg.chat.id, lines.join('\n'));
     return;
   }
 }
@@ -461,8 +715,8 @@ function mainMenu(scope) {
     return {
       inline_keyboard: [
         [{ text: '📡 广播', callback_data: 'm:broadcast' }, { text: '👥 我的群组/频道', callback_data: 'm:groups' }],
-        [{ text: '🎫 访客模式', callback_data: 'm:guest' }, { text: '💼 企业账号', callback_data: 'm:biz' }],
-        [{ text: '🔄 刷新', callback_data: 'm:back' }],
+        [{ text: '🛡 新人验证', callback_data: 'm:verify' }, { text: '🎫 访客模式', callback_data: 'm:guest' }],
+        [{ text: '💼 企业账号', callback_data: 'm:biz' }, { text: '🔄 刷新', callback_data: 'm:back' }],
       ],
     };
   }
@@ -536,6 +790,7 @@ async function buildGroupsList(env) {
 
 async function handleCallback(cq, env) {
   const data = cq.data || '';
+  if (data.startsWith('v:')) { await handleVerifyCallback(cq, env); return; }
   const msg = cq.message;
   if (!msg || !msg.chat) { await tgSafe(env, 'answerCallbackQuery', { callback_query_id: cq.id }); return; }
   const chat = msg.chat;
@@ -610,6 +865,12 @@ async function handleCallback(cq, env) {
     const cur = await getSetting(env, 'business', '0'); const nv = cur === '1' ? '0' : '1';
     await setSetting(env, 'business', nv);
     await edit('💼 企业账号模式：' + (nv === '1' ? '已开启' : '已关闭'), mainMenu(scope)); return;
+  }
+  if (action === 'verify') {
+    if (scope !== 'private' || !(await isBotAdmin(env, userId))) { await send(env, chat.id, '仅机器人管理员可用。'); return; }
+    const cur = await getSetting(env, 'verify', '1'); const nv = cur === '1' ? '0' : '1';
+    await setSetting(env, 'verify', nv);
+    await edit('🛡 新人验证：' + (nv === '1' ? '已开启（新用户点选数学题答案）' : '已关闭（新用户直接转发）'), mainMenu(scope)); return;
   }
   if (action === 'guest') {
     const cur = await getSetting(env, 'guest', '1'); const nv = cur === '1' ? '0' : '1';
