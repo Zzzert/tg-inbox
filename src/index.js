@@ -13,6 +13,15 @@ const json = (data, status) =>
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    // Cloudflare Turnstile 验证页与验证 API
+    if (request.method === 'GET' && url.pathname === '/verify') {
+      return serveVerifyPage(env);
+    }
+    if (request.method === 'POST' && url.pathname === '/api/turnstile') {
+      return handleTurnstileVerify(request, env);
+    }
+
     const webhookPath = env.WEBHOOK_PATH ? '/webhook/' + env.WEBHOOK_PATH : '/webhook';
     const isWebhook = request.method === 'POST' && (
       url.pathname === webhookPath || (!env.WEBHOOK_PATH && url.pathname === '/')
@@ -23,7 +32,7 @@ export default {
       }
       let update = null;
       try { update = await request.json(); } catch (e) {}
-      if (update) ctx.waitUntil(handleUpdate(update, env));
+      if (update) ctx.waitUntil(handleUpdate(update, env, url.origin));
       return json({ ok: true });
     }
     return new Response('tg relay bot is running', { status: 200 });
@@ -166,12 +175,73 @@ function ctxOpts(msg, cfg, extra, noQuote) {
   return o;
 }
 
+// ---------- 全局底部按钮（私聊） ----------
+
+function parseBottomButtons(raw) {
+  const arr = parseJson(raw, []);
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const item of arr) {
+    if (typeof item === 'string') {
+      const s = item.trim();
+      if (s) out.push({ label: s, action: s });
+      continue;
+    }
+    if (item && typeof item.label === 'string') {
+      const label = item.label.trim();
+      if (!label) continue;
+      const action = typeof item.action === 'string' && item.action.trim() ? item.action.trim() : label;
+      out.push({ label: label, action: action });
+    }
+  }
+  return out;
+}
+
+function parseBottomButtonInput(text) {
+  if (text === '清除') return [];
+  const out = [];
+  for (const line of String(text || '').split(/\n+/)) {
+    const s = line.trim();
+    if (!s) continue;
+    const i = s.indexOf('=');
+    let label = s;
+    let action = s;
+    if (i > 0) {
+      label = s.slice(0, i).trim();
+      action = s.slice(i + 1).trim() || label;
+    }
+    if (label) out.push({ label: label, action: action });
+  }
+  return out;
+}
+
+function buildReplyKeyboard(buttons) {
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 2) {
+    rows.push(buttons.slice(i, i + 2).map((b) => ({ text: b.label })));
+  }
+  return { keyboard: rows, resize_keyboard: true, is_persistent: true };
+}
+
+async function bottomKeyboardMarkup(env) {
+  const btns = parseBottomButtons(await getSetting(env, 'bottom_buttons', '[]'));
+  if (!btns.length) return undefined;
+  return { reply_markup: buildReplyKeyboard(btns) };
+}
+
+async function mapBottomButton(env, text) {
+  const btns = parseBottomButtons(await getSetting(env, 'bottom_buttons', '[]'));
+  const hit = btns.find((b) => b.label === text);
+  if (hit && hit.action && hit.action !== text) return hit.action;
+  return null;
+}
+
 // ---------- 更新分发 ----------
 
-async function handleUpdate(update, env) {
+async function handleUpdate(update, env, origin) {
   if (update.callback_query) return handleCallback(update.callback_query, env);
   if (update.my_chat_member) return handleMyChatMember(update.my_chat_member, env);
-  if (update.message) return handleMessage(update.message, env);
+  if (update.message) return handleMessage(update.message, env, origin);
 }
 
 async function handleMyChatMember(upd, env) {
@@ -185,18 +255,18 @@ async function handleMyChatMember(upd, env) {
   }
 }
 
-async function handleMessage(msg, env) {
+async function handleMessage(msg, env, origin) {
   const type = msg.chat && msg.chat.type;
-  if (type === 'private') return handlePrivate(msg, env);
+  if (type === 'private') return handlePrivate(msg, env, origin);
   if (type === 'group' || type === 'supergroup') return handleGroup(msg, env);
   if (type === 'channel') { await upsertGroup(env, msg.chat); return; }
 }
 
 // ---------- 私聊：绑定 / 转发 / 回复 ----------
 
-async function handlePrivate(msg, env) {
+async function handlePrivate(msg, env, origin) {
   const userId = msg.from.id;
-  const text = msg.text || '';
+  let text = msg.text || '';
 
   // 绑定管理员：/bind <ADMIN_CODE>
   const bindMatch = text.match(/^\/(?:bind|login)\s+(\S+)/);
@@ -226,15 +296,18 @@ async function handlePrivate(msg, env) {
   const user = await ensureUser(env, msg.from);
   if (!user || user.banned || user.closed) return;
 
+  const mapped = await mapBottomButton(env, text);
+  if (mapped) text = mapped;
+
   const verifyOn = (await getSetting(env, 'verify', '1')) !== '0';
   const verified = isVerifiedUser(user);
 
   if (text.startsWith('/')) {
-    if (/^\/start(@\w+)?(\s|$)/.test(text)) {
+    if (/^\/(start|help)(@\w+)?(\s|$)/.test(text)) {
       if (verifyOn && !verified) {
-        await maybeSendVerification(msg, env, user);
+        await maybeSendVerification(msg, env, user, origin);
       } else {
-        await send(env, msg.chat.id, '请直接发送消息，管理员会收到。');
+        await send(env, msg.chat.id, '请直接发送消息，管理员会收到。', await bottomKeyboardMarkup(env));
       }
     }
     return;
@@ -243,7 +316,7 @@ async function handlePrivate(msg, env) {
   if (verifyOn && !verified) {
     await env.DB.prepare('UPDATE users SET pending_msg_id = ?, last_seen = ? WHERE user_id = ?')
       .bind(msg.message_id, nowSec(), userId).run();
-    await maybeSendVerification(msg, env, user);
+    await maybeSendVerification(msg, env, user, origin);
     return;
   }
 
@@ -310,13 +383,21 @@ function makeMathQuestion(userId) {
   return { text: a + ' + ' + b + ' = ?（点选正确答案）', buttons: buttons };
 }
 
-async function maybeSendVerification(msg, env, user) {
+async function maybeSendVerification(msg, env, user, origin) {
   const now = nowSec();
   if (user.verify_sent_at && now - user.verify_sent_at < 60) return;
-  const q = makeMathQuestion(user.user_id);
-  await send(env, msg.chat.id, '🛡 为防止广告骚扰，请先完成一个简单验证：\n' + q.text, {
-    reply_markup: { inline_keyboard: q.buttons },
-  });
+
+  if (env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY && origin) {
+    const url = origin.replace(/\/+$/, '') + '/verify';
+    await send(env, msg.chat.id, '🛡 为防止广告和机器人骚扰，请先完成 Cloudflare 人机验证。\n点下面的按钮，在打开的页面里点一下验证即可。', {
+      reply_markup: { inline_keyboard: [[{ text: '🛡 打开 Cloudflare 验证', web_app: { url: url } }]] },
+    });
+  } else {
+    const q = makeMathQuestion(user.user_id);
+    await send(env, msg.chat.id, '🛡 为防止广告骚扰，请先完成一个简单验证：\n' + q.text, {
+      reply_markup: { inline_keyboard: q.buttons },
+    });
+  }
   await env.DB.prepare('UPDATE users SET verify_sent_at = ? WHERE user_id = ?').bind(now, user.user_id).run();
 }
 
@@ -334,11 +415,12 @@ async function verifyUserAndForward(env, userId) {
   const user = await env.DB.prepare('SELECT pending_msg_id FROM users WHERE user_id = ?').bind(userId).first();
   const pending = user && user.pending_msg_id;
   await env.DB.prepare('UPDATE users SET pending_msg_id = NULL WHERE user_id = ?').bind(userId).run();
+  const kb = await bottomKeyboardMarkup(env);
   if (pending) {
-    await send(env, userId, '✅ 验证通过，正在发送你刚才的消息。');
+    await send(env, userId, '✅ 验证通过，正在发送你刚才的消息。', kb);
     await forwardToAdminsRaw(env, userId, pending, userId);
   } else {
-    await send(env, userId, '✅ 验证通过，现在可以发送消息了。');
+    await send(env, userId, '✅ 验证通过，现在可以发送消息了。', kb);
   }
   return true;
 }
@@ -377,6 +459,174 @@ async function handleVerifyCallback(cq, env) {
   await verifyUserAndForward(env, clickerId);
 }
 
+// ---------- Cloudflare Turnstile ----------
+
+function timingSafeEqualHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function validateInitData(initData, botToken) {
+  try {
+    const params = new URLSearchParams(initData);
+    const hash = params.get('hash');
+    if (!hash) return null;
+    params.delete('hash');
+    const dataCheckString = Array.from(params.entries())
+      .map(([k, v]) => k + '=' + v)
+      .sort()
+      .join('\n');
+    const enc = new TextEncoder();
+    const baseKey = await crypto.subtle.importKey('raw', enc.encode('WebAppData'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const secretKey = await crypto.subtle.sign('HMAC', baseKey, enc.encode(botToken));
+    const key = await crypto.subtle.importKey('raw', secretKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sig = await crypto.subtle.sign('HMAC', key, enc.encode(dataCheckString));
+    const hex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    if (!timingSafeEqualHex(hex, hash)) return null;
+    const authDate = Number(params.get('auth_date') || 0);
+    if (!authDate || Math.abs(nowSec() - authDate) > 86400) return null;
+    const user = JSON.parse(params.get('user') || 'null');
+    if (!user || !user.id) return null;
+    return user;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function verifyTurnstile(env, token, ip) {
+  const form = new FormData();
+  form.append('secret', env.TURNSTILE_SECRET_KEY);
+  form.append('response', token);
+  if (ip) form.append('remoteip', ip);
+  const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
+  return res.json().catch(() => ({ success: false }));
+}
+
+async function handleTurnstileVerify(request, env) {
+  try {
+    if (!env.BOT_TOKEN) return json({ ok: false, error: '机器人未配置 BOT_TOKEN' }, 500);
+    if (!env.TURNSTILE_SECRET_KEY) return json({ ok: false, error: 'Turnstile 未配置' }, 500);
+    let body = {};
+    try { body = await request.json(); } catch (e) {}
+    const initData = String(body.initData || '');
+    const token = String(body.token || '');
+    if (!initData || !token) return json({ ok: false, error: '缺少验证参数' }, 400);
+
+    const user = await validateInitData(initData, env.BOT_TOKEN);
+    if (!user) return json({ ok: false, error: 'Telegram 身份校验失败，请从机器人聊天里重新打开' }, 401);
+    const userId = Number(user.id);
+    if (!userId) return json({ ok: false, error: '用户身份无效' }, 401);
+
+    const row = await env.DB.prepare('SELECT * FROM users WHERE user_id = ?').bind(userId).first();
+    if (!row) return json({ ok: false, error: '请先给机器人发一条消息，再点验证按钮' }, 400);
+    if (row.banned) return json({ ok: false, error: '账号已被封禁' }, 403);
+    if (isVerifiedUser(row)) return json({ ok: true, already: true });
+
+    const ip = request.headers.get('CF-Connecting-IP') || '';
+    const cf = await verifyTurnstile(env, token, ip);
+    if (!cf || !cf.success) return json({ ok: false, error: 'Cloudflare 验证未通过，请重试' }, 400);
+
+    await verifyUserAndForward(env, userId);
+    return json({ ok: true });
+  } catch (e) {
+    return json({ ok: false, error: String((e && e.message) || e) }, 500);
+  }
+}
+
+function serveVerifyPage(env) {
+  const siteKey = String(env.TURNSTILE_SITE_KEY || '');
+  if (!siteKey) {
+    return new Response('<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:24px">Cloudflare Turnstile 未配置：请在 Worker 变量里设置 TURNSTILE_SITE_KEY 和 TURNSTILE_SECRET_KEY。</body>', {
+      status: 500,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    });
+  }
+  const siteKeyJson = JSON.stringify(siteKey);
+  const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>人机验证</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;min-height:100%;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;background:#f3f6fb;color:#111827}
+  .wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+  .card{width:100%;max-width:390px;background:#fff;border-radius:20px;padding:26px 22px 22px;box-shadow:0 12px 40px rgba(15,23,42,.12);text-align:center}
+  .icon{width:64px;height:64px;border-radius:50%;background:#e0f2fe;display:flex;align-items:center;justify-content:center;margin:0 auto 14px;font-size:30px}
+  h1{font-size:22px;margin:0 0 8px}
+  p{font-size:14px;line-height:1.6;color:#4b5563;margin:0 0 16px}
+  #cf{display:flex;justify-content:center;margin:10px 0 14px;min-height:65px}
+  button{width:100%;border:0;border-radius:12px;padding:14px;font-size:15px;font-weight:700;color:#fff;background:#2563eb;cursor:pointer}
+  button:disabled{opacity:.45;cursor:default}
+  #msg{min-height:22px;margin-top:12px;font-size:13px;color:#b91c1c}
+  #msg.ok{color:#15803d}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="icon">🛡</div>
+    <h1>人机验证</h1>
+    <p>为防止广告和机器人骚扰，请先完成一次 Cloudflare 验证。验证通过后会自动返回聊天。</p>
+    <div id="cf"></div>
+    <button id="go" disabled>验证并继续</button>
+    <div id="msg"></div>
+  </div>
+</div>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+  var siteKey = ${siteKeyJson};
+  var cfToken = '';
+  var msgEl = document.getElementById('msg');
+  var goEl = document.getElementById('go');
+  function show(t, ok) { msgEl.textContent = t || ''; msgEl.className = ok ? 'ok' : ''; }
+  function initTurnstile() {
+    if (!window.turnstile) { show('Cloudflare 验证组件加载失败，请刷新重试。'); return; }
+    turnstile.render('#cf', {
+      sitekey: siteKey,
+      callback: function (token) { cfToken = token; goEl.disabled = false; show(''); },
+      'expired-callback': function () { cfToken = ''; goEl.disabled = true; show('验证已过期，请重新完成。'); },
+      'error-callback': function () { show('验证组件出错，请刷新重试。'); }
+    });
+  }
+  try {
+    if (window.Telegram && Telegram.WebApp) Telegram.WebApp.ready();
+  } catch (e) {}
+  goEl.addEventListener('click', function () {
+    var initData = '';
+    try { initData = (window.Telegram && Telegram.WebApp && Telegram.WebApp.initData) || ''; } catch (e) {}
+    if (!initData) { show('请在 Telegram 中打开本页面。'); return; }
+    if (!cfToken) { show('请先完成上面的验证。'); return; }
+    goEl.disabled = true;
+    show('正在验证...');
+    fetch('/api/turnstile', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ initData: initData, token: cfToken })
+    }).then(function (r) { return r.json().catch(function () { return {}; }); }).then(function (data) {
+      if (data && data.ok) {
+        show('✅ 验证通过，请返回 Telegram。', true);
+        setTimeout(function () { try { if (window.Telegram && Telegram.WebApp) Telegram.WebApp.close(); } catch (e) {} }, 1200);
+      } else {
+        show('❌ ' + ((data && data.error) || '验证失败，请重试'));
+        goEl.disabled = false;
+        if (window.turnstile) { try { turnstile.reset(); } catch (e) {} }
+      }
+    }).catch(function () {
+      show('网络错误，请重试。');
+      goEl.disabled = false;
+    });
+  });
+</script>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer onload="initTurnstile()"></script>
+</body>
+</html>`;
+  return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+}
+
 async function forwardToAdmins(msg, env) {
   return forwardToAdminsRaw(env, msg.chat.id, msg.message_id, msg.from.id);
 }
@@ -404,7 +654,9 @@ async function forwardToAdminsRaw(env, fromChatId, messageId, fromUserId) {
 }
 
 async function handleAdminPrivate(msg, env) {
-  const text = msg.text || '';
+  let text = msg.text || '';
+  const mappedBottom = await mapBottomButton(env, text);
+  if (mappedBottom) text = mappedBottom;
 
   if (text === '取消') {
     await clearPending(env, msg.chat.id, msg.from.id);
@@ -444,7 +696,7 @@ async function handleAdminPrivate(msg, env) {
   }
 
   if (/^\/(start|help)(@\w+)?$/.test(text)) {
-    await send(env, msg.chat.id, '私聊转发机器人：\n• 别人私聊机器人 → 自动转发给你（带发送人）\n• 你左滑转发消息回复 → 直接发回给对方\n• 管理员指令（回复转发消息）：/ban /unban /close /open /trust /reset /info /cleanup\n• 管理菜单：/menu\n• 绑定管理员：/bind 绑定码');
+    await send(env, msg.chat.id, '私聊转发机器人：\n• 别人私聊机器人 → 自动转发给你（带发送人）\n• 你左滑转发消息回复 → 直接发回给对方\n\n管理员指令（私聊机器人发送，或先回复转发消息再发送）：\n/ban — 封禁：回复转发消息，或 /ban 用户ID\n/unban — 解封：/unban 用户ID\n/close — 结束对话（回复转发消息）\n/open — 重新开启对话\n/trust — 永久免验证\n/reset — 重置验证\n/info — 查看用户信息\n/cleanup — 清理 180 天前的转发映射\n\n普通回复会直接发回给用户；/menu 打开管理菜单。');
     return;
   }
 }
@@ -716,7 +968,8 @@ function mainMenu(scope) {
       inline_keyboard: [
         [{ text: '📡 广播', callback_data: 'm:broadcast' }, { text: '👥 我的群组/频道', callback_data: 'm:groups' }],
         [{ text: '🛡 新人验证', callback_data: 'm:verify' }, { text: '🎫 访客模式', callback_data: 'm:guest' }],
-        [{ text: '💼 企业账号', callback_data: 'm:biz' }, { text: '🔄 刷新', callback_data: 'm:back' }],
+        [{ text: '🕹 底部按钮', callback_data: 'm:bottom_buttons' }, { text: '💼 企业账号', callback_data: 'm:biz' }],
+        [{ text: '🔄 刷新', callback_data: 'm:back' }],
       ],
     };
   }
@@ -866,6 +1119,11 @@ async function handleCallback(cq, env) {
     await setSetting(env, 'business', nv);
     await edit('💼 企业账号模式：' + (nv === '1' ? '已开启' : '已关闭'), mainMenu(scope)); return;
   }
+  if (action === 'bottom_buttons') {
+    if (scope !== 'private') { await send(env, chat.id, '群组底部按钮请在群管理菜单里设置。'); return; }
+    await promptInput(env, chat.id, userId, 'bottom_buttons', '请发送底部按钮，每行一个。\n格式：显示文字=点击后发送的内容\n例如：\n菜单=/menu\n开始=/start\n帮助=/help\n普通文字也可以（点击后发送这句话）。发送「清除」清空。', hdrOpts);
+    return;
+  }
   if (action === 'verify') {
     if (scope !== 'private' || !(await isBotAdmin(env, userId))) { await send(env, chat.id, '仅机器人管理员可用。'); return; }
     const cur = await getSetting(env, 'verify', '1'); const nv = cur === '1' ? '0' : '1';
@@ -903,6 +1161,15 @@ async function applyPending(msg, env, action, group) {
     if (!(await isBotAdmin(env, userId))) { await send(env, chatId, '仅机器人管理员可用。', base); return; }
     const res = await doBroadcast(env, text);
     await send(env, chatId, '📡 广播完成：成功 ' + res.ok + '，失败 ' + res.fail + '，目标 ' + res.total + ' 个会话。', base);
+    return;
+  }
+
+  if (action === 'bottom_buttons') {
+    if (!(await isBotAdmin(env, userId))) { await send(env, chatId, '仅机器人管理员可用。', base); return; }
+    const btns = parseBottomButtonInput(text);
+    await setSetting(env, 'bottom_buttons', JSON.stringify(btns));
+    await send(env, chatId, '✅ 底部按钮已保存（' + btns.length + ' 个）。', base);
+    if (btns.length) await send(env, chatId, '👇 底部按钮已更新：', { reply_markup: buildReplyKeyboard(btns) });
     return;
   }
 

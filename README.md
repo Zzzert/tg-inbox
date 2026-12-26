@@ -2,11 +2,11 @@
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Zzzert/tg-inbox)
 
-一个跑在 **Cloudflare Workers + D1** 上的 Telegram 机器人：私聊转发、本地数学题人机验证、管理员指令、群管理菜单，全部不需要服务器。
+一个跑在 **Cloudflare Workers + D1** 上的 Telegram 机器人：私聊转发、Cloudflare Turnstile 人机验证、管理员指令、群管理菜单，全部不需要服务器。
 
 - 别人私聊机器人 → 消息（含媒体）转发到管理员 Telegram，带发送人。
 - 管理员左滑转发消息回复 → 自动发回原用户。
-- 新用户先做一道简单算术按钮题，不用 hCaptcha，不依赖外部接口。
+- 新用户先完成 **Cloudflare Turnstile** 人机验证（未配置时自动回退到本地算术题），挡住广告和机器人。
 - 群管理：欢迎语、进群欢迎、自动回复、指令、黑名单、过滤、广播、统计、多管理员等。
 
 ---
@@ -19,12 +19,12 @@
 - 管理员回复转发消息时，机器人以“引用原消息”的方式发回给用户。
 - 回复以机器人身份发出，不暴露管理员账号。
 
-### 本地人机验证
-- 新用户第一次私聊，机器人发出 **2 + 3 = ?** 这样的简单算术题，4 个按钮点选正确答案。
-- 通过后才转发用户消息；不通过不会打扰管理员。
+### 人机验证
+- 默认方式：**Cloudflare Turnstile**。新用户第一次私聊，机器人发送一个 Mini App 按钮；打开后完成 Cloudflare 验证，验证通过才转发消息。
+- 验证不通过时不会打扰管理员；验证通过后会自动发出刚才待转发的消息。
 - 验证有效期 30 天；管理员可用 `/trust` 永久信任，用 `/reset` 重置。
 - 可在私聊里发送 `/menu` → **新人验证** 开启或关闭。
-- 不用 hCaptcha，也不用任何外部验证接口。
+- 如果没配置 `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY`，会自动回退到本地算术题按钮，不依赖外部接口。
 
 ### 管理员指令
 管理员在私聊里发送，或**回复一条转发消息**再发送：
@@ -43,6 +43,12 @@
 | `/broadcast` | 向所有群组和私聊用户广播 |
 
 也可以直接带用户 ID，例如 `/ban 123456789`。
+
+**怎么用：**
+- 方式 A：先**回复一条转发消息**，再发送命令。例如回复用户消息后发送 `/ban`。
+- 方式 B：不回复，直接带用户 ID。例如 `/ban 123456789`。
+- 只有管理员私聊里这些命令才有效；普通回复会原样发给用户，命令本身不会发给用户。
+- 发送 `/help` 可随时在机器人里查看指令用法。
 
 ### 群管理
 群管理员在群里发送 `/menu` 打开菜单：
@@ -92,6 +98,8 @@
    | `ADMIN_CODE` | 是 | 管理员绑定口令，自己设一个随机串 |
    | `WEBHOOK_PATH` | 否 | 随机串；不填时 webhook 路径用 `/webhook` |
    | `TG_SECRET` | 否 | Telegram 推送校验；不填时不做这个校验 |
+   | `TURNSTILE_SITE_KEY` | 否 | Cloudflare Turnstile 站点 key |
+   | `TURNSTILE_SECRET_KEY` | 否 | Cloudflare Turnstile secret key |
    | `OWNER_ID` | 否 | 直接指定管理员数字 ID，可代替 `/bind` |
 
 7. 点击 **Deploy** 或 **Retry deployment**，让绑定和变量生效。
@@ -152,6 +160,22 @@ bash deploy.sh
 >
 > `.cloudflare-token` 已在 `.gitignore` 中，不会提交。
 
+### 配置 Cloudflare Turnstile 人机验证
+
+想在机器人里用 Cloudflare 验证，按下面做：
+
+1. Cloudflare Dashboard → **Turnstile** → **Add widget**。
+2. Hostname 填你的 Worker 域名（例如 `tg-inbox.你的子域.workers.dev`），模式选 **Managed**。
+3. 创建后复制 **Site Key** 和 **Secret Key**。
+4. 在 Worker 的 Variables/Secrets（或 `secrets.json`）里设置：
+   - `TURNSTILE_SITE_KEY`
+   - `TURNSTILE_SECRET_KEY`
+5. 重新部署。
+
+验证页面由 Worker 自己提供：`https://<你的 Worker 域名>/verify`。机器人会给新用户发送打开这个页面的按钮，验证通过后自动继续。
+
+> 不设置这两个值时会自动回退到本地算术题验证。使用 Turnstile 时，组件 Hostname 必须包含你的 Worker 域名。
+
 ### 最后一步：激活 Webhook（至关重要）
 
 方法一和方法二需要手动设置 webhook；`deploy.sh` 会自动设置。
@@ -185,7 +209,7 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 ## 📖 使用说明
 
 ### 私聊转发 + 验证
-1. 新用户私聊机器人，先收到算术题按钮；点对正确答案后，刚才发出的消息会转发给管理员。
+1. 新用户私聊机器人，先收到验证按钮；打开并完成 Cloudflare Turnstile 后，刚才发出的消息会转发给管理员。（未配置 Turnstile 时是算术题按钮。）
 2. 之后用户直接发消息即可。
 3. 管理员在 Telegram 里**左滑**转发消息 → 回复 → 机器人把回复发回给用户。
 4. 管理员回复 `/ban`、`/close` 等指令时，指令不会发给用户，而是对这条转发消息对应的用户生效。
@@ -195,6 +219,27 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 2. 群管理员发送 `/menu`。
 3. 按菜单提示操作。
 
+### 自定义底部按钮
+私聊管理员发送 `/menu` → **🕹 底部按钮**。每行一个按钮，格式：
+
+```
+显示文字=点击后发送的内容
+```
+
+例如：
+
+```
+菜单=/menu
+开始=/start
+帮助=/help
+咨询=我想咨询
+```
+
+- 发送「清除」清空。
+- 保存后按钮会出现在管理员私聊底部；已验证用户会在验证通过或发送 `/start` 后看到。
+- 普通文字会作为一条消息发给管理员；`/` 开头的命令按钮在管理员私聊里生效，访客端只支持 `/start` 和 `/help`。
+- 群里的底部按钮仍是群管理菜单里的“🕹 设置底部按钮”，和私聊的全局按钮互不影响。
+
 ### 设置格式
 
 | 项目 | 格式 |
@@ -203,7 +248,8 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 | 消息模板 | 每行一条：`名称=内容`，用 `{tpl:名称}` 引用 |
 | 自定义指令 | 每行一条：`命令=回复内容`（如 `hello=你好`） |
 | 黑名单 / 过滤词 | 多个词用逗号或换行分隔 |
-| 底部按钮 | 多个按钮用逗号或换行分隔 |
+| 群底部按钮 | 多个按钮用逗号或换行分隔 |
+| 私聊底部按钮 | 每行一个：`显示文字=点击后发送的内容` |
 | 多管理员 | 数字 user id，多个用逗号分隔 |
 | 清空列表 | 发送 `清除` |
 
@@ -218,6 +264,10 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 | `WEBHOOK_PATH` | 否 | webhook 路径中的随机串；不填时用 `/webhook` |
 | `TG_SECRET` | 否 | Telegram `secret_token` 校验 |
 | `OWNER_ID` | 否 | 直接指定管理员数字 ID |
+| `TURNSTILE_SITE_KEY` | 否* | Cloudflare Turnstile 站点 key |
+| `TURNSTILE_SECRET_KEY` | 否* | Cloudflare Turnstile secret |
+
+\* 不填会自动回退到本地算术题验证；要用 Cloudflare 验证就填这两项。
 
 ---
 
@@ -226,14 +276,14 @@ https://api.telegram.org/bot<你的 BOT_TOKEN>/setWebhook?url=https://<你的 Wo
 **Q1：机器人不回复、收不到消息？**
 检查 webhook 是否设置成功、`BOT_TOKEN` 是否正确、D1 的 `DB` 绑定是否存在并执行过 `schema.sql`。
 
-**Q2：验证按钮点了没反应？**
-检查 webhook 是否包含 `callback_query` 更新；如果使用的是本文的 URL，默认就会包含。确认 Worker 日志里没有报错。
+**Q2：验证按钮点了没反应 / 一直转圈？**
+检查：① `TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET_KEY` 是否正确；② Turnstile 组件的域名是否包含你的 Worker 域名；③ webhook 是否包含 `callback_query` 更新；④ Worker 日志里是否有报错。
 
 **Q3：群功能不生效？**
 确认：① 群 ID 正确；② 机器人是群管理员；③ BotFather 里已关闭 Group Privacy；④ 发送 `/menu` 的人本身是群管理员。
 
 **Q4：新用户一直不转发？**
-默认开启了“新人验证”。让用户点选算术题正确答案；或者管理员在私聊 `/menu` → **新人验证** 关闭；或者回复转发消息发 `/trust` 永久信任。
+默认开启了“新人验证”。让用户点按钮完成 Cloudflare Turnstile（没配置 Turnstile 时是算术题）；或者管理员在私聊 `/menu` → **新人验证** 关闭；或者回复转发消息发 `/trust` 永久信任。
 
 **Q5：截图里的 hCaptcha 人机验证还在？**
 那是旧机器人留在聊天记录里的按钮，不是这个项目生成的。在 Telegram 里清空与机器人的旧聊天记录即可。
@@ -263,7 +313,8 @@ Telegram Bot API 有文件大小限制；超过限制的文件无法转发。
 - 广播会发送给所有已知群组和私聊过机器人的用户，发送有间隔，避免触发频率限制。
 - “企业账号”目前只保存开关状态，完整的 Telegram Business 能力需要另外接入。
 - 统计按 UTC 日期记录。
-- 验证默认 30 天有效；到期后需要重新点一次算术题，管理员 `/trust` 可永久免验证。
+- 验证默认 30 天有效；到期后需要重新验证，管理员 `/trust` 可永久免验证。
+- 使用 Cloudflare Turnstile 时，Turnstile 组件的域名必须包含你的 Worker 域名，否则页面会提示验证失败。
 
 ## 目录
 
